@@ -1,36 +1,37 @@
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Azure.Core;
 using Azure.Identity;
-using Azure.Security.KeyVault.Secrets;
 using D365SalesOrderSync.Application.Interfaces;
 using D365SalesOrderSync.Domain.Models;
-using Microsoft.Dynamics.DataEntities;
 
 namespace D365SalesOrderSync.Infrastructure.D365;
 
 public class D365SalesOrderClient : ID365SalesOrderClient
 {
     private readonly HttpClient _httpClient;
-    private readonly SecretClient _secretClient;
-    private readonly IConfiguration _configuration;
+    private readonly TokenCredential _credential;
     private readonly ILogger<D365SalesOrderClient> _logger;
     private readonly string _d365EnvironmentUrl;
+    private readonly string _apiPath;
+    private AccessToken _cachedToken;
 
     public D365SalesOrderClient(
         HttpClient httpClient,
-        SecretClient secretClient,
         IConfiguration configuration,
         ILogger<D365SalesOrderClient> logger)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-        _secretClient = secretClient ?? throw new ArgumentNullException(nameof(secretClient));
-        _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        
-        _d365EnvironmentUrl = _configuration.GetValue<string>("D365EnvironmentUrl") 
-            ?? throw new ArgumentException("D365EnvironmentUrl not configured");
-        
-        _httpClient.BaseAddress = new Uri($"{_d365EnvironmentUrl}/api/services/SalesOrderService/SalesOrderCreate/");
+
+        _d365EnvironmentUrl = configuration["D365:EnvironmentUrl"]
+            ?? throw new ArgumentException("D365:EnvironmentUrl not configured");
+        _apiPath = configuration["D365:ApiPath"]
+            ?? throw new ArgumentException("D365:ApiPath not configured");
+
+        _credential = new DefaultAzureCredential();
+        _httpClient.BaseAddress = new Uri($"{_d365EnvironmentUrl}/{_apiPath}");
     }
 
     public async Task<OrderSyncResult> CreateSalesOrderAsync(SalesOrder order, CancellationToken cancellationToken = default)
@@ -39,23 +40,19 @@ public class D365SalesOrderClient : ID365SalesOrderClient
 
         try
         {
-            var (accessToken, _) = await GetAccessTokenAsync(cancellationToken);
-            
-            _httpClient.DefaultRequestHeaders.Authorization = 
-                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
-            _httpClient.DefaultRequestHeaders.Add("Content-Type", "application/json");
+            var accessToken = await GetAccessTokenAsync(cancellationToken);
 
-            var d365Order = MapToD365Order(order);
-            
-            var response = await _httpClient.PostAsJsonAsync("", d365Order, cancellationToken);
+            using var request = new HttpRequestMessage(HttpMethod.Post, "");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+            request.Content = JsonContent.Create(MapToD365Order(order));
+
+            var response = await _httpClient.SendAsync(request, cancellationToken);
             var responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
 
             if (response.IsSuccessStatusCode)
             {
                 var d365Response = JsonSerializer.Deserialize<D365SalesOrderResponse>(responseContent);
-                
-                _logger.LogInformation("Sales order created successfully in D365: {SalesId}", 
-                    d365Response?.SalesId);
+                _logger.LogInformation("Sales order created in D365: {SalesId}", d365Response?.SalesId);
 
                 return new OrderSyncResult
                 {
@@ -65,12 +62,12 @@ public class D365SalesOrderClient : ID365SalesOrderClient
                 };
             }
 
-            _logger.LogError("D365 API error: {StatusCode} - {Response}", 
-                response.StatusCode, responseContent);
+            _logger.LogError("D365 API error: {StatusCode} - {Response}", response.StatusCode, responseContent);
 
-            var isRetryable = response.StatusCode is 
-                System.Net.HttpStatusCode.ServiceUnavailable or 
-                System.Net.HttpStatusCode.TooManyRequests;
+            var isRetryable = response.StatusCode is
+                System.Net.HttpStatusCode.ServiceUnavailable or
+                System.Net.HttpStatusCode.TooManyRequests or
+                System.Net.HttpStatusCode.GatewayTimeout;
 
             return new OrderSyncResult
             {
@@ -82,46 +79,25 @@ public class D365SalesOrderClient : ID365SalesOrderClient
         catch (HttpRequestException ex)
         {
             _logger.LogError(ex, "Network error calling D365");
-            return new OrderSyncResult
-            {
-                Success = false,
-                ErrorMessage = $"Network error: {ex.Message}",
-                Status = SyncStatus.Retryable
-            };
+            return new OrderSyncResult { Success = false, ErrorMessage = $"Network error: {ex.Message}", Status = SyncStatus.Retryable };
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Unexpected error creating sales order in D365");
-            return new OrderSyncResult
-            {
-                Success = false,
-                ErrorMessage = $"Unexpected error: {ex.Message}",
-                Status = SyncStatus.Failed
-            };
+            return new OrderSyncResult { Success = false, ErrorMessage = $"Unexpected error: {ex.Message}", Status = SyncStatus.Failed };
         }
     }
 
-    private async Task<(string AccessToken, string TokenType)> GetAccessTokenAsync(CancellationToken cancellationToken)
+    private async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken)
     {
-        var clientIdSecret = await _secretClient.GetSecretAsync("D365ClientId", cancellationToken: cancellationToken);
-        var clientSecretSecret = await _secretClient.GetSecretAsync("D365ClientSecret", cancellationToken: cancellationToken);
-        var tenantIdSecret = await _secretClient.GetSecretAsync("D365TenantId", cancellationToken: cancellationToken);
+        if (_cachedToken.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+            return _cachedToken.Token;
 
-        var tokenUrl = $"https://login.microsoftonline.com/{tenantIdSecret.Value.Value}/oauth2/v2.0/token";
-        
-        var tokenRequest = new Dictionary<string, string>
-        {
-            ["client_id"] = clientIdSecret.Value.Value,
-            ["client_secret"] = clientSecretSecret.Value.Value,
-            ["scope"] = $"{_d365EnvironmentUrl}/.default",
-            ["grant_type"] = "client_credentials"
-        };
+        _cachedToken = await _credential.GetTokenAsync(
+            new TokenRequestContext([$"{_d365EnvironmentUrl}/.default"]),
+            cancellationToken);
 
-        var tokenResponse = await _httpClient.PostAsJsonAsync(tokenUrl, tokenRequest, cancellationToken);
-        var tokenContent = await tokenResponse.Content.ReadAsStringAsync(cancellationToken);
-        var tokenResult = JsonSerializer.Deserialize<OAuthTokenResponse>(tokenContent);
-
-        return (tokenResult!.AccessToken, tokenResult.TokenType);
+        return _cachedToken.Token;
     }
 
     private static object MapToD365Order(SalesOrder order)
@@ -147,13 +123,6 @@ public class D365SalesOrderClient : ID365SalesOrderClient
             }).ToList()
         };
     }
-}
-
-public class OAuthTokenResponse
-{
-    public string AccessToken { get; set; } = string.Empty;
-    public string TokenType { get; set; } = string.Empty;
-    public int ExpiresIn { get; set; }
 }
 
 public class D365SalesOrderResponse

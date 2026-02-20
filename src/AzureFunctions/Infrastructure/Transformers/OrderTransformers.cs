@@ -20,36 +20,37 @@ public class ShopifyToD365Transformer : IOrderTransformer
     {
         ArgumentNullException.ThrowIfNull(sourceOrder);
 
-        // Lookup or create customer in D365
         var customerAccount = await _customerLookup.FindCustomerAccountAsync(
-            sourceOrder.CustomerEmail, 
-            sourceOrder.CustomerName, 
+            sourceOrder.CustomerEmail,
+            sourceOrder.CustomerName,
             cancellationToken);
 
         if (string.IsNullOrEmpty(customerAccount))
-        {
             customerAccount = await _customerLookup.CreateCustomerAsync(sourceOrder, cancellationToken);
-        }
 
-        var defaultCurrency = _configuration.GetValue<string>("DefaultCurrency", "USD");
-        var defaultWarehouse = _configuration.GetValue<string>("DefaultWarehouse", "GW");
-        var defaultSite = _configuration.GetValue<string>("DefaultSite", "Site1");
+        var defaultCurrency = _configuration["Shopify:DefaultCurrency"] ?? throw new ArgumentException("Shopify:DefaultCurrency not configured");
+        var defaultWarehouse = _configuration["Shopify:DefaultWarehouse"] ?? throw new ArgumentException("Shopify:DefaultWarehouse not configured");
+        var defaultSite = _configuration["Shopify:DefaultSite"] ?? throw new ArgumentException("Shopify:DefaultSite not configured");
+        var defaultPaymentTerms = _configuration["Shopify:DefaultPaymentTerms"] ?? throw new ArgumentException("Shopify:DefaultPaymentTerms not configured");
+        var defaultUnitSymbol = _configuration["Shopify:DefaultUnitSymbol"] ?? throw new ArgumentException("Shopify:DefaultUnitSymbol not configured");
+        var deliveryDays = _configuration.GetValue("Shopify:DeliveryDays", 3);
+        var fallbackCustomer = _configuration["Shopify:FallbackCustomerAccount"] ?? throw new ArgumentException("Shopify:FallbackCustomerAccount not configured");
 
         return new SalesOrder
         {
             OrderId = sourceOrder.OrderId,
-            CustomerAccountNumber = customerAccount ?? "CASH",
+            CustomerAccountNumber = customerAccount ?? fallbackCustomer,
             OrderDate = sourceOrder.OrderDate,
-            DeliveryDate = sourceOrder.OrderDate.AddDays(3),
+            DeliveryDate = sourceOrder.OrderDate.AddDays(deliveryDays),
             CurrencyCode = string.IsNullOrEmpty(sourceOrder.CurrencyCode) ? defaultCurrency : sourceOrder.CurrencyCode,
             TotalAmount = sourceOrder.TotalAmount,
-            PaymentTerms = "Net30",
+            PaymentTerms = defaultPaymentTerms,
             Lines = sourceOrder.LineItems.Select(li => new SalesLine
             {
                 ItemId = li.Sku,
                 ProductName = li.Name,
                 Quantity = li.Quantity,
-                UnitSymbol = "ea",
+                UnitSymbol = defaultUnitSymbol,
                 SalesPrice = li.UnitPrice,
                 LineAmount = li.LineTotal,
                 WarehouseId = defaultWarehouse,
@@ -76,36 +77,37 @@ public class WooCommerceToD365Transformer : IOrderTransformer
     {
         ArgumentNullException.ThrowIfNull(sourceOrder);
 
-        // WooCommerce uses different field names - map them
         var customerAccount = await _customerLookup.FindCustomerAccountAsync(
             sourceOrder.CustomerEmail,
             sourceOrder.CustomerName,
             cancellationToken);
 
         if (string.IsNullOrEmpty(customerAccount))
-        {
             customerAccount = await _customerLookup.CreateCustomerAsync(sourceOrder, cancellationToken);
-        }
 
-        var defaultCurrency = _configuration.GetValue<string>("DefaultCurrency", "USD");
-        var defaultWarehouse = _configuration.GetValue<string>("DefaultWarehouse", "GW");
-        var defaultSite = _configuration.GetValue<string>("DefaultSite", "Site1");
+        var defaultCurrency = _configuration["WooCommerce:DefaultCurrency"] ?? throw new ArgumentException("WooCommerce:DefaultCurrency not configured");
+        var defaultWarehouse = _configuration["WooCommerce:DefaultWarehouse"] ?? throw new ArgumentException("WooCommerce:DefaultWarehouse not configured");
+        var defaultSite = _configuration["WooCommerce:DefaultSite"] ?? throw new ArgumentException("WooCommerce:DefaultSite not configured");
+        var defaultPaymentTerms = _configuration["WooCommerce:DefaultPaymentTerms"] ?? throw new ArgumentException("WooCommerce:DefaultPaymentTerms not configured");
+        var defaultUnitSymbol = _configuration["WooCommerce:DefaultUnitSymbol"] ?? throw new ArgumentException("WooCommerce:DefaultUnitSymbol not configured");
+        var deliveryDays = _configuration.GetValue("WooCommerce:DeliveryDays", 5);
+        var fallbackCustomer = _configuration["WooCommerce:FallbackCustomerAccount"] ?? throw new ArgumentException("WooCommerce:FallbackCustomerAccount not configured");
 
         return new SalesOrder
         {
             OrderId = sourceOrder.OrderId,
-            CustomerAccountNumber = customerAccount ?? "CASH",
+            CustomerAccountNumber = customerAccount ?? fallbackCustomer,
             OrderDate = sourceOrder.OrderDate,
-            DeliveryDate = sourceOrder.OrderDate.AddDays(5),
+            DeliveryDate = sourceOrder.OrderDate.AddDays(deliveryDays),
             CurrencyCode = string.IsNullOrEmpty(sourceOrder.CurrencyCode) ? defaultCurrency : sourceOrder.CurrencyCode,
             TotalAmount = sourceOrder.TotalAmount + sourceOrder.ShippingAmount,
-            PaymentTerms = "Net30",
+            PaymentTerms = defaultPaymentTerms,
             Lines = sourceOrder.LineItems.Select(li => new SalesLine
             {
                 ItemId = li.Sku,
                 ProductName = li.Name,
                 Quantity = li.Quantity,
-                UnitSymbol = "ea",
+                UnitSymbol = defaultUnitSymbol,
                 SalesPrice = li.UnitPrice,
                 LineAmount = li.LineTotal,
                 WarehouseId = defaultWarehouse,

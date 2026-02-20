@@ -10,17 +10,20 @@ public class OrderWebhookFunction
 {
     private readonly IOrderSyncService _syncService;
     private readonly ILogger<OrderWebhookFunction> _logger;
+    private readonly int _maxDeliveryCount;
 
     public OrderWebhookFunction(
         IOrderSyncService syncService,
-        ILogger<OrderWebhookFunction> logger)
+        ILogger<OrderWebhookFunction> logger,
+        IConfiguration configuration)
     {
         _syncService = syncService ?? throw new ArgumentNullException(nameof(syncService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _maxDeliveryCount = configuration.GetValue("ServiceBus:MaxDeliveryCount", 3);
     }
 
     [Function(nameof(OrderWebhookFunction))]
-    public async Task<ServiceBusMessage> Run(
+    public async Task Run(
         [ServiceBusTrigger("order-created", "order-processor", Connection = "ServiceBusConnection")]
         ServiceBusReceivedMessage message,
         ServiceBusMessageActions messageActions)
@@ -42,23 +45,23 @@ public class OrderWebhookFunction
             {
                 _logger.LogError("Failed to deserialize order from webhook");
                 await messageActions.DeadLetterMessageAsync(message, "DeserializationFailed");
-                return null!;
+                return;
             }
 
             var result = await _syncService.SyncOrderAsync(order);
 
-            return result.Status switch
+            await (result.Status switch
             {
-                SyncStatus.Synced or SyncStatus.CreatedAsDraft => await HandleSuccessAsync(result, message, messageActions, orderId),
-                SyncStatus.Retryable => await HandleRetryableAsync(message, messageActions, orderId),
-                SyncStatus.Failed => await HandleFailedAsync(result, message, messageActions, orderId),
-                _ => await HandleUnknownAsync(message, messageActions, orderId)
-            };
+                SyncStatus.Synced or SyncStatus.CreatedAsDraft => HandleSuccessAsync(result, message, messageActions, orderId),
+                SyncStatus.Retryable => HandleRetryableAsync(message, messageActions, orderId),
+                SyncStatus.Failed => HandleFailedAsync(result, message, messageActions, orderId),
+                _ => HandleUnknownAsync(message, messageActions, orderId)
+            });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Unhandled exception processing order {OrderId}", orderId);
-            return await HandleExceptionAsync(ex, message, messageActions, orderId);
+            await HandleExceptionAsync(ex, message, messageActions, orderId);
         }
     }
 
@@ -113,9 +116,9 @@ public class OrderWebhookFunction
 
     private async Task HandleExceptionAsync(Exception ex, ServiceBusReceivedMessage message, ServiceBusMessageActions messageActions, string orderId)
     {
-        if (message.DeliveryCount < 3)
+        if (message.DeliveryCount < _maxDeliveryCount)
         {
-            _logger.LogWarning(ex, "Exception processing order {OrderId}, abandoning for retry (attempt {Attempt})", 
+            _logger.LogWarning(ex, "Exception processing order {OrderId}, abandoning for retry (attempt {Attempt})",
                 orderId, message.DeliveryCount + 1);
             await messageActions.AbandonMessageAsync(message);
         }

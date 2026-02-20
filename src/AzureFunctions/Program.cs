@@ -1,5 +1,3 @@
-using Azure.Identity;
-using Azure.Security.KeyVault.Secrets;
 using D365SalesOrderSync.Application.Interfaces;
 using D365SalesOrderSync.Application.Services;
 using D365SalesOrderSync.Infrastructure.D365;
@@ -16,18 +14,11 @@ builder.ConfigureFunctionsWebApplication();
 
 var configuration = builder.Configuration;
 
-// Key Vault
-builder.Services.AddSingleton<SecretClient>(sp =>
-{
-    var keyVaultUri = configuration.GetValue<string>("KeyVaultUri");
-    return new SecretClient(new Uri(keyVaultUri!), new DefaultAzureCredential());
-});
-
 // Validators
 builder.Services.AddSingleton<IOrderValidator, EcommerceOrderValidator>();
 
 // Transformers - configured by platform
-var platform = configuration.GetValue<string>("EcommercePlatform", "shopify").ToLower();
+var platform = configuration.GetValue<string>("EcommercePlatform", "shopify")!.ToLower();
 switch (platform)
 {
     case "woocommerce":
@@ -41,9 +32,8 @@ switch (platform)
 // Customer Lookup
 builder.Services.AddSingleton<ICustomerLookupService, D365CustomerLookupService>();
 
-// D365 Client
+// D365 Client - HttpClient managed by factory, auth via Managed Identity
 builder.Services.AddHttpClient<D365SalesOrderClient>();
-builder.Services.AddSingleton<D365SalesOrderClient>();
 
 // Order Sync Service
 builder.Services.AddScoped<IOrderSyncService>(sp =>
